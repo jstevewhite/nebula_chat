@@ -2132,6 +2132,20 @@ async fn get_tool_execution(
         .map_err(|e| e.to_string())
 }
 
+/// Every tool execution recorded for a conversation, oldest first. The
+/// Trajectory view pairs these with the assistant messages' `tool_calls` so a
+/// row can show the exact arguments, the full result, and the failure status.
+#[tauri::command]
+async fn get_conversation_tool_executions(
+    state: State<'_, AppState>,
+    conversation_id: String,
+) -> Result<Vec<crate::memory::audit_logger::ToolExecutionRecord>, String> {
+    let lib = state.librarian.lock().await;
+    lib.audit
+        .list_executions_for_conversation(&conversation_id)
+        .map_err(|e| e.to_string())
+}
+
 #[tauri::command]
 async fn get_conversation_tasks(
     state: State<'_, AppState>,
@@ -2988,6 +3002,9 @@ struct ToolStatus {
     description: String,
     server: String,
     enabled: bool,
+    /// Raw JSON Schema advertised by the server. Consumed by the Trajectory
+    /// inspector's Schema tab; other callers ignore it.
+    input_schema: serde_json::Value,
 }
 
 #[tauri::command]
@@ -3018,6 +3035,7 @@ async fn get_tools(
             description: t.description,
             server,
             enabled: !settings.disabled_tools.contains(&t.name),
+            input_schema: t.input_schema,
         });
     }
 
@@ -3628,6 +3646,7 @@ pub fn run() {
             fetch_proxied_image,
             execute_tool,
             get_tool_execution,
+            get_conversation_tool_executions,
             get_conversation_tasks,
             add_mcp_server,
             edit_mcp_server,

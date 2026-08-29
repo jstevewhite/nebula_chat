@@ -171,6 +171,14 @@ interface StreamStatsEvent {
 interface ChatInterfaceProps {
     conversationId: string | null;
     onCreateConversation?: (title: string) => Promise<string | null>;
+    /**
+     * Called when a generation completes, so the host can share the stats with
+     * other views (Trajectory). Stats are live-only: Nebula does not persist
+     * them, so this is the sole path by which another view can see them.
+     */
+    onStatsUpdate?: (messageId: string, stats: StreamStatsEvent) => void;
+    /** Called whenever the persisted message set changes, to cue a refresh. */
+    onHistoryChanged?: () => void;
 }
 
 interface ModelOption {
@@ -201,7 +209,7 @@ interface GenerationSettings {
     reasoning_effort?: string; // "low", "medium", "high"
 }
 
-export default function ChatInterface({ conversationId, onCreateConversation }: ChatInterfaceProps) {
+export default function ChatInterface({ conversationId, onCreateConversation, onStatsUpdate, onHistoryChanged }: ChatInterfaceProps) {
     const [messages, setMessages] = useState<Message[]>([]);
     const [input, setInput] = useState("");
     const [loading, setLoading] = useState(false);
@@ -288,6 +296,14 @@ export default function ChatInterface({ conversationId, onCreateConversation }: 
     const [copiedCodeVal, setCopiedCodeVal] = useState<string | null>(null); // To show 'Check' icon momentarily
     const [messageStats, setMessageStats] = useState<Record<string, StreamStatsEvent>>({});
     const pendingStatsRef = useRef<StreamStatsEvent | null>(null);
+
+    // Cue dependent views (Trajectory) to re-read persisted history once a
+    // generation settles or the message set changes. Gated on `loading` so we
+    // don't refetch on every streamed frame.
+    useEffect(() => {
+        if (loading) return;
+        onHistoryChanged?.();
+    }, [loading, messages.length, conversationId]);
 
     const scrollRef = useRef<HTMLDivElement>(null);
     const contentRef = useRef<HTMLDivElement>(null);
@@ -1251,6 +1267,7 @@ export default function ChatInterface({ conversationId, onCreateConversation }: 
                     const stats = pendingStatsRef.current;
                     pendingStatsRef.current = null;
                     setMessageStats(prev => ({ ...prev, [statsKey]: stats }));
+                    onStatsUpdate?.(statsKey, stats);
                 }
 
                 // Auto-Title Trigger (If this was the first exchange)
