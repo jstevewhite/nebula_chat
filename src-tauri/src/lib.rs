@@ -977,9 +977,22 @@ async fn send_message(
             .unwrap_or(128000); // Default to 128k (standard for modern models), fallback was 64k
 
         // Prune context
-        let pruned_messages = ContextManager::prune_messages(final_messages, context_limit)
+        let mut pruned_messages = ContextManager::prune_messages(final_messages, context_limit)
             .map_err(|e| e.to_string())?;
         tracing::debug!("[DEBUG] Messages pruned. Calling provider...");
+
+        // Optional per-provider quirk: collapse every system message into one
+        // leading block for servers whose chat template assumes a single system
+        // turn (vLLM). Applied after pruning so what the context inspector shows
+        // is exactly what goes over the wire.
+        if provider_config.squash_system_messages {
+            pruned_messages = ContextManager::squash_system_messages(pruned_messages);
+            tracing::debug!(
+                "[DEBUG] Squashed system messages for provider '{}': {} messages remain",
+                provider_id,
+                pruned_messages.len()
+            );
+        }
 
         // Context Inspection: If enabled, emit context and wait for user approval
         if settings.context_inspection_enabled {

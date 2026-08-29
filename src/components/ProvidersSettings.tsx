@@ -28,6 +28,7 @@ export interface ProviderConfig {
     api_key?: string;
     models: ModelConfig[];
     icon?: string;
+    squash_system_messages?: boolean;
 }
 
 interface ProviderCardProps {
@@ -197,6 +198,26 @@ function ProviderCard({ providerKey, config, onUpdate, onDelete, onFetch, loadin
                             </p>
                         )}
                     </div>
+                )}
+
+                {/* vLLM and friends: chat templates that assume exactly one
+                    leading system turn choke on Nebula's several system
+                    messages (system prompt + skills + compaction summary). */}
+                {config.provider_type !== "Anthropic" && (
+                    <label className="flex items-start gap-2 cursor-pointer">
+                        <input
+                            type="checkbox"
+                            checked={!!config.squash_system_messages}
+                            onChange={(e) => onUpdate({ squash_system_messages: e.target.checked })}
+                            className="mt-0.5 accent-blue-500"
+                        />
+                        <span className="text-xs text-[var(--color-text-secondary)]">
+                            Merge system messages into one leading block
+                            <span className="block text-[10px] text-[var(--color-text-tertiary)]">
+                                Enable for servers that require a single system message at the start (e.g. vLLM chat templates).
+                            </span>
+                        </span>
+                    </label>
                 )}
 
                 {/* Models */}

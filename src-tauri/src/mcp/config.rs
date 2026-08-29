@@ -98,6 +98,14 @@ pub struct ProviderConfig {
     /// icon in the UI. Presentation-only; never sent to any LLM.
     #[serde(default)]
     pub icon: Option<String>,
+    /// When true, every `role: "system"` message is merged into a single system
+    /// message at the head of the request before it is sent to this provider.
+    /// Some OpenAI-compatible servers (notably vLLM, whose chat templates often
+    /// assume exactly one leading system turn) error or silently drop content
+    /// when handed several system messages. Off by default; Anthropic already
+    /// folds system messages into its flat `system` field regardless.
+    #[serde(default)]
+    pub squash_system_messages: bool,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, Default)]
@@ -722,6 +730,7 @@ mod tests {
             api_key: Some("k".to_string()),
             models: vec![],
             icon: Some("🦄".to_string()),
+            squash_system_messages: false,
         };
         let json = serde_json::to_string(&cfg).unwrap();
         // Guard against a future `skip_serializing_if` silently dropping the
@@ -729,6 +738,15 @@ mod tests {
         assert!(json.contains(r#""icon":"🦄""#), "icon must be present in JSON: {json}");
         let back: ProviderConfig = serde_json::from_str(&json).unwrap();
         assert_eq!(back.icon.as_deref(), Some("🦄"));
+    }
+
+    #[test]
+    fn squash_system_messages_defaults_false_for_legacy_provider_entries() {
+        let back: ProviderConfig = serde_json::from_str(
+            r#"{"enabled":true,"provider_type":"OpenAICompatible","base_url":"http://x/v1","api_key":"k","models":[]}"#,
+        )
+        .unwrap();
+        assert!(!back.squash_system_messages);
     }
 
     #[test]

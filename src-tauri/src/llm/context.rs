@@ -42,6 +42,56 @@ impl ContextManager {
 
         Ok(pruned)
     }
+
+    /// Merge every `role: "system"` message into a single system message at the
+    /// head of the list, joined by blank lines, preserving their relative order.
+    ///
+    /// Nebula normally sends several system messages (active system prompt,
+    /// skills block, compaction summary). Chat templates on some
+    /// OpenAI-compatible servers — vLLM's in particular — assume exactly one
+    /// leading system turn and either error or drop the extras. Enabled
+    /// per-provider via `ProviderConfig::squash_system_messages`.
+    ///
+    /// Non-system messages keep their order. Empty system messages are dropped;
+    /// if there are no system messages at all the list is returned untouched.
+    pub fn squash_system_messages(messages: Vec<Message>) -> Vec<Message> {
+        if !messages.iter().any(|m| m.role == "system") {
+            return messages;
+        }
+
+        let mut system_parts: Vec<String> = Vec::new();
+        let mut rest: Vec<Message> = Vec::with_capacity(messages.len());
+        // Keep the first system message as the carrier so its id/created_at
+        // survive; only its content is replaced with the merged text.
+        let mut carrier: Option<Message> = None;
+
+        for msg in messages {
+            if msg.role == "system" {
+                let text = msg.content.clone().unwrap_or_default();
+                if !text.trim().is_empty() {
+                    system_parts.push(text);
+                }
+                if carrier.is_none() {
+                    carrier = Some(msg);
+                }
+            } else {
+                rest.push(msg);
+            }
+        }
+
+        if system_parts.is_empty() {
+            // Every system message was blank — drop them rather than sending an
+            // empty leading turn, which some servers also reject.
+            return rest;
+        }
+
+        let mut out = Vec::with_capacity(rest.len() + 1);
+        let mut head = carrier.expect("carrier set whenever a system message exists");
+        head.content = Some(system_parts.join("\n\n"));
+        out.push(head);
+        out.extend(rest);
+        out
+    }
 }
 
 #[cfg(test)]
@@ -148,5 +198,51 @@ mod tests {
         let out = ContextManager::prune_messages(msgs, 1_000_000).unwrap();
         let order: Vec<&str> = out.iter().filter_map(|m| m.content.as_deref()).collect();
         assert_eq!(order, vec!["sys", "1", "2", "3", "4"]);
+    }
+
+    #[test]
+    fn squash_merges_all_system_messages_into_a_single_head() {
+        let msgs = vec![
+            msg("system", "prompt"),
+            msg("system", "skills"),
+            msg("user", "hi"),
+            msg("system", "summary"),
+            msg("assistant", "yo"),
+        ];
+        let out = ContextManager::squash_system_messages(msgs);
+
+        assert_eq!(out.len(), 3);
+        assert_eq!(out[0].role, "system");
+        assert_eq!(out[0].content.as_deref(), Some("prompt\n\nskills\n\nsummary"));
+        let roles: Vec<&str> = out.iter().map(|m| m.role.as_str()).collect();
+        assert_eq!(roles, vec!["system", "user", "assistant"]);
+    }
+
+    #[test]
+    fn squash_is_a_noop_without_system_messages() {
+        let msgs = vec![msg("user", "hi"), msg("assistant", "yo")];
+        let out = ContextManager::squash_system_messages(msgs.clone());
+        let roles: Vec<&str> = out.iter().map(|m| m.role.as_str()).collect();
+        assert_eq!(roles, vec!["user", "assistant"]);
+        assert_eq!(out.len(), msgs.len());
+    }
+
+    #[test]
+    fn squash_drops_blank_system_messages_entirely() {
+        let msgs = vec![msg("system", "   "), msg("user", "hi")];
+        let out = ContextManager::squash_system_messages(msgs);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].role, "user");
+    }
+
+    #[test]
+    fn squash_preserves_tool_call_linkage_on_non_system_messages() {
+        let mut tool_result = msg("tool", "result");
+        tool_result.tool_call_id = Some("call_1".to_string());
+        let msgs = vec![msg("user", "hi"), msg("system", "sys"), tool_result];
+        let out = ContextManager::squash_system_messages(msgs);
+
+        assert_eq!(out[0].role, "system");
+        assert_eq!(out[2].tool_call_id.as_deref(), Some("call_1"));
     }
 }
