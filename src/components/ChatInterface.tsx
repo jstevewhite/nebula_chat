@@ -198,8 +198,23 @@ interface GenerationSettings {
     max_tokens?: number;
     presence_penalty?: number;
     frequency_penalty?: number;
-    reasoning_effort?: string; // "low", "medium", "high"
+    reasoning_effort?: string; // "low", "medium", "high", "xhigh"
 }
+
+// Reasoning-level choices offered by the generation-settings dropdown. "xhigh"
+// is the extra-high tier some reasoning models expose above "high"; providers
+// that don't know the value will reject it, so it is opt-in like the rest.
+const REASONING_EFFORT_OPTIONS = [
+    { id: "none", label: "None", value: "" },
+    { id: "low", label: "Low", value: "low" },
+    { id: "medium", label: "Medium", value: "medium" },
+    { id: "high", label: "High", value: "high" },
+    { id: "xhigh", label: "Extra High", value: "xhigh" },
+];
+
+const REASONING_EFFORT_LABELS: Record<string, string> = Object.fromEntries(
+    REASONING_EFFORT_OPTIONS.map((o) => [o.value, o.label]),
+);
 
 export default function ChatInterface({ conversationId, onCreateConversation }: ChatInterfaceProps) {
     const [messages, setMessages] = useState<Message[]>([]);
@@ -1752,17 +1767,12 @@ export default function ChatInterface({ conversationId, onCreateConversation }: 
                                                     {modelReasoningCapabilities.supportsThinkingMode && !modelReasoningCapabilities.supportsReasoningEffort && "Thinking Mode"}
                                                     {modelReasoningCapabilities.supportsExtendedThinking && !modelReasoningCapabilities.supportsReasoningEffort && !modelReasoningCapabilities.supportsThinkingMode && "Extended Thinking"}
                                                 </span>
-                                                <span className="capitalize">{genSettings.reasoning_effort || 'None'}</span>
+                                                <span>{REASONING_EFFORT_LABELS[genSettings.reasoning_effort ?? ''] ?? genSettings.reasoning_effort}</span>
                                             </div>
                                             <CustomSelect
                                                 value={genSettings.reasoning_effort || ''}
                                                 onChange={(val) => setGenSettings({ ...genSettings, reasoning_effort: val || undefined })}
-                                                options={[
-                                                    { id: "none", label: "None", value: "" },
-                                                    { id: "low", label: "Low", value: "low" },
-                                                    { id: "medium", label: "Medium", value: "medium" },
-                                                    { id: "high", label: "High", value: "high" },
-                                                ]}
+                                                options={REASONING_EFFORT_OPTIONS}
                                                 className="w-full"
                                                 placeholder="None"
                                             />
