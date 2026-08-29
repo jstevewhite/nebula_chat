@@ -1,7 +1,7 @@
 use crate::llm::provider::{
     GenerationOptions, LlmProvider, Message, StreamContent, ToolDefinition,
 };
-use crate::llm::think_tag::ThinkTagSplitter;
+use crate::llm::think_tag::{TagScrubber, ThinkTagSplitter};
 use anyhow::{Context, Result};
 use async_trait::async_trait;
 use futures::StreamExt;
@@ -27,22 +27,112 @@ fn extract_text_from_content(msg_content: &Value) -> String {
         return s.to_string();
     }
     if let Some(arr) = msg_content.as_array() {
+        // Any part carrying a `text` field counts, whatever its `type` tag says.
+        // Keying off `type == "text"` alone silently drops the response when a
+        // multimodal server labels its text parts something else (`output_text`).
         let mut out = String::new();
         for part in arr {
-            if let Some(t) = part.get("type").and_then(|v| v.as_str()) {
-                match t {
-                    "text" => {
-                        if let Some(txt) = part.get("text").and_then(|v| v.as_str()) {
-                            out.push_str(txt);
-                        }
-                    }
-                    _ => {}
-                }
+            if let Some(txt) = part.get("text").and_then(|v| v.as_str()) {
+                out.push_str(txt);
+            } else {
+                tracing::warn!("Ignoring content part with no `text` field: {}", part);
             }
         }
         return out;
     }
     String::new()
+}
+
+/// Routes streamed deltas to the text and reasoning channels.
+///
+/// Providers split reasoning from content in one of two ways: a dedicated
+/// `reasoning_content` field, or inline `<think>...</think>` tags in the content
+/// stream. Nebula supports both, but they must not be applied at once. Once a
+/// provider has used the dedicated field, the inline splitter is retired — a
+/// stray unmatched `<think>` reaching the content channel (as happens when a
+/// server-side reasoning parser consumes the closing tag but leaks the opening
+/// one) would otherwise latch the splitter into reasoning mode with no closing
+/// tag left to bring it back, routing the entire answer to the reasoning pane
+/// and leaving the message body empty.
+enum ContentMode {
+    /// No dedicated reasoning field seen yet: split inline `<think>` blocks.
+    Split(ThinkTagSplitter),
+    /// Provider separates reasoning itself: content is all text, minus any
+    /// leaked tag artifacts.
+    Scrub(TagScrubber),
+}
+
+struct ReasoningRouter {
+    content_mode: ContentMode,
+    text: String,
+    reasoning: String,
+}
+
+impl ReasoningRouter {
+    fn new() -> Self {
+        Self {
+            content_mode: ContentMode::Split(ThinkTagSplitter::new()),
+            text: String::new(),
+            reasoning: String::new(),
+        }
+    }
+
+    fn emit_text<F: Fn(StreamContent)>(&mut self, chunk: &str, emit: &F) {
+        if chunk.is_empty() {
+            return;
+        }
+        emit(StreamContent::Text(chunk.to_string()));
+        self.text.push_str(chunk);
+    }
+
+    fn emit_reasoning<F: Fn(StreamContent)>(&mut self, chunk: &str, emit: &F) {
+        if chunk.is_empty() {
+            return;
+        }
+        emit(StreamContent::Reasoning(chunk.to_string()));
+        self.reasoning.push_str(chunk);
+    }
+
+    /// Feed a chunk from a dedicated reasoning field. Retires the inline
+    /// splitter, flushing anything it still holds.
+    fn push_reasoning<F: Fn(StreamContent)>(&mut self, chunk: &str, emit: &F) {
+        if chunk.is_empty() {
+            // Some servers emit `reasoning_content: ""` on every delta whether
+            // or not the model reasons. Retiring the splitter on that would
+            // disable inline <think> splitting for the whole stream.
+            return;
+        }
+        if let ContentMode::Split(splitter) = &mut self.content_mode {
+            tracing::debug!(
+                "Provider uses a dedicated reasoning field; retiring the <think> splitter"
+            );
+            let (text_tail, reasoning_tail) = splitter.flush();
+            self.content_mode = ContentMode::Scrub(TagScrubber::new());
+            self.emit_text(&text_tail, emit);
+            self.emit_reasoning(&reasoning_tail, emit);
+        }
+        self.emit_reasoning(chunk, emit);
+    }
+
+    /// Feed a chunk from the content channel.
+    fn push_content<F: Fn(StreamContent)>(&mut self, chunk: &str, emit: &F) {
+        let (text_out, reasoning_out) = match &mut self.content_mode {
+            ContentMode::Split(splitter) => splitter.push(chunk),
+            ContentMode::Scrub(scrubber) => (scrubber.push(chunk), String::new()),
+        };
+        self.emit_text(&text_out, emit);
+        self.emit_reasoning(&reasoning_out, emit);
+    }
+
+    /// Flush whatever the splitter was holding back for a possible tag match.
+    fn finish<F: Fn(StreamContent)>(&mut self, emit: &F) {
+        let (text_tail, reasoning_tail) = match &mut self.content_mode {
+            ContentMode::Split(splitter) => splitter.flush(),
+            ContentMode::Scrub(scrubber) => (scrubber.flush(), String::new()),
+        };
+        self.emit_text(&text_tail, emit);
+        self.emit_reasoning(&reasoning_tail, emit);
+    }
 }
 
 pub struct OpenAiProvider {
@@ -517,10 +607,25 @@ impl LlmProvider for OpenAiProvider {
         let reasoning_from_field = choice
             .get("reasoning_content")
             .and_then(|v| v.as_str())
+            // An empty string proves nothing about the provider; treating it as
+            // "the server already split reasoning out" would scrub a real inline
+            // <think> block into the answer body.
+            .filter(|s| !s.is_empty())
             .map(|s| s.to_string());
 
         // Split inline <think>...</think> out of the main content (MiniMax, etc.).
-        let (clean_content, inline_reasoning) = {
+        // Skipped entirely when the server populated `reasoning_content`: it has
+        // already done the split, and a stray unmatched `<think>` left in the
+        // content would otherwise route the entire answer to the reasoning
+        // channel and leave the message body empty.
+        let (clean_content, inline_reasoning) = if reasoning_from_field.is_some() {
+            // Server already split reasoning out; drop any leaked tag artifact
+            // rather than rendering it, and never treat it as a mode switch.
+            let mut scrubber = TagScrubber::new();
+            let mut text = scrubber.push(&content_text);
+            text.push_str(&scrubber.flush());
+            (text, String::new())
+        } else {
             let mut splitter = ThinkTagSplitter::new();
             let (mut text, mut reasoning) = splitter.push(&content_text);
             let (text_tail, reasoning_tail) = splitter.flush();
@@ -818,13 +923,11 @@ impl LlmProvider for OpenAiProvider {
 
         let mut stream = response.bytes_stream();
 
-        let mut full_content = String::new();
-        let mut full_reasoning = String::new();
+        let mut router = ReasoningRouter::new();
         let mut tool_calls_acc: Vec<Value> = Vec::new();
 
         let mut sse_buffer = String::new();
         let mut saw_any_delta = false;
-        let mut think_splitter = ThinkTagSplitter::new();
 
         let mut current_tool_index: Option<usize> = None;
         let mut current_tool_id = String::new();
@@ -856,60 +959,48 @@ impl LlmProvider for OpenAiProvider {
                                 if let Some(choice) = choices.first() {
                                     if let Some(delta) = choice.get("delta") {
                                         tracing::debug!("Raw delta: {:?}", delta);
-                                        // Content — route through ThinkTagSplitter so that
-                                        // inline <think>...</think> blocks (MiniMax, some
-                                        // Ollama models) are surfaced as reasoning instead
-                                        // of mixed into the main text channel.
-                                        let mut feed_content = |chunk: &str| {
-                                            let (text_out, reasoning_out) =
-                                                think_splitter.push(chunk);
-                                            if !text_out.is_empty() {
-                                                on_token(StreamContent::Text(text_out.clone()));
-                                                full_content.push_str(&text_out);
-                                            }
-                                            if !reasoning_out.is_empty() {
-                                                on_token(StreamContent::Reasoning(
-                                                    reasoning_out.clone(),
-                                                ));
-                                                full_reasoning.push_str(&reasoning_out);
-                                            }
-                                        };
 
-                                        if let Some(content_str) = delta["content"].as_str() {
-                                            feed_content(content_str);
-                                            saw_any_delta = true;
-                                        } else if let Some(parts) = delta["content"].as_array() {
-                                            for part in parts {
-                                                if part.get("type").and_then(|v| v.as_str())
-                                                    == Some("text")
-                                                {
-                                                    if let Some(txt) =
-                                                        part.get("text").and_then(|v| v.as_str())
-                                                    {
-                                                        feed_content(txt);
-                                                        saw_any_delta = true;
-                                                    }
-                                                }
-                                            }
-                                        }
-
-                                        // Reasoning (DeepSeek/Qwen) - Check common fields
+                                        // Reasoning (DeepSeek/Qwen/vLLM) — check common
+                                        // fields. Handled BEFORE content so a delta
+                                        // carrying both retires the inline splitter before
+                                        // any of its content is routed.
                                         let reasoning_chunk = delta
                                             .get("reasoning_content")
                                             .or_else(|| delta.get("reasoning"))
                                             .or_else(|| delta.get("thinking"))
-                                            .and_then(|v| v.as_str());
+                                            .and_then(|v| v.as_str())
+                                            .filter(|s| !s.is_empty());
 
                                         if let Some(reasoning_str) = reasoning_chunk {
                                             tracing::debug!(
                                                 "🧩 Reasoning chunk: {}",
                                                 reasoning_str
                                             );
-                                            on_token(StreamContent::Reasoning(
-                                                reasoning_str.to_string(),
-                                            ));
-                                            full_reasoning.push_str(reasoning_str);
+                                            router.push_reasoning(reasoning_str, &on_token);
                                             saw_any_delta = true;
+                                        }
+
+                                        if let Some(content_str) = delta["content"].as_str() {
+                                            router.push_content(content_str, &on_token);
+                                            saw_any_delta = true;
+                                        } else if let Some(parts) = delta["content"].as_array() {
+                                            // Accept any part carrying a `text` field rather
+                                            // than only `type == "text"` — multimodal servers
+                                            // use other tags (e.g. `output_text`), and
+                                            // dropping those silently loses the response.
+                                            for part in parts {
+                                                if let Some(txt) =
+                                                    part.get("text").and_then(|v| v.as_str())
+                                                {
+                                                    router.push_content(txt, &on_token);
+                                                    saw_any_delta = true;
+                                                } else {
+                                                    tracing::warn!(
+                                                        "Ignoring content part with no `text` field: {}",
+                                                        part
+                                                    );
+                                                }
+                                            }
                                         }
 
                                         // Tool Calls
@@ -974,16 +1065,10 @@ impl LlmProvider for OpenAiProvider {
             }));
         }
 
-        // Flush any content the splitter was holding for a possible tag match.
-        let (text_tail, reasoning_tail) = think_splitter.flush();
-        if !text_tail.is_empty() {
-            on_token(StreamContent::Text(text_tail.clone()));
-            full_content.push_str(&text_tail);
-        }
-        if !reasoning_tail.is_empty() {
-            on_token(StreamContent::Reasoning(reasoning_tail.clone()));
-            full_reasoning.push_str(&reasoning_tail);
-        }
+        // Flush anything the splitter was holding for a possible tag match.
+        router.finish(&on_token);
+        let full_content = router.text;
+        let full_reasoning = router.reasoning;
 
         if full_content.is_empty()
             && full_reasoning.is_empty()
@@ -1120,5 +1205,126 @@ mod tests {
             {"type": "text", "text": "ok"}
         ]);
         assert_eq!(extract_text_from_content(&content), "ok");
+    }
+
+    // --- ReasoningRouter -----------------------------------------------------
+
+    fn drain(chunks: Vec<(&str, &str)>) -> (String, String) {
+        // Each item is (kind, chunk) where kind is "reasoning" or "content",
+        // fed in order to mimic the delta sequence of a stream.
+        let seen = std::sync::Mutex::new(Vec::<String>::new());
+        let emit = |c: StreamContent| {
+            let tag = match c {
+                StreamContent::Text(s) => format!("T:{}", s),
+                StreamContent::Reasoning(s) => format!("R:{}", s),
+            };
+            seen.lock().unwrap().push(tag);
+        };
+        let mut router = ReasoningRouter::new();
+        for (kind, chunk) in chunks {
+            match kind {
+                "reasoning" => router.push_reasoning(chunk, &emit),
+                "content" => router.push_content(chunk, &emit),
+                other => panic!("bad kind {other}"),
+            }
+        }
+        router.finish(&emit);
+        // Accumulators and the emitted stream must agree.
+        let emitted_text: String = seen
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|s| s.strip_prefix("T:").map(str::to_string))
+            .collect();
+        let emitted_reasoning: String = seen
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|s| s.strip_prefix("R:").map(str::to_string))
+            .collect();
+        assert_eq!(emitted_text, router.text, "emitted text vs accumulator");
+        assert_eq!(
+            emitted_reasoning, router.reasoning,
+            "emitted reasoning vs accumulator"
+        );
+        (router.text, router.reasoning)
+    }
+
+    // Baseline: no dedicated reasoning field, so inline tags are split.
+    #[test]
+    fn router_splits_inline_think_tags_when_no_reasoning_field() {
+        let (t, r) = drain(vec![
+            ("content", "<think>pondering"),
+            ("content", "</think>the answer"),
+        ]);
+        assert_eq!(t, "the answer");
+        assert_eq!(r, "pondering");
+    }
+
+    // The regression this exists for: vLLM-style servers put the think body in
+    // `reasoning_content` but can leak a bare opening `<think>` into content.
+    // The splitter must already be retired, or it latches and eats the answer.
+    #[test]
+    fn router_keeps_answer_when_reasoning_field_precedes_orphan_open_tag() {
+        let (t, r) = drain(vec![
+            ("reasoning", "pondering deeply"),
+            ("content", "<think>"),
+            ("content", "the answer"),
+        ]);
+        assert_eq!(t, "the answer", "answer must reach the text channel");
+        assert_eq!(r, "pondering deeply");
+    }
+
+    // Same, but the reasoning field and the stray tag ride in one delta. The
+    // stream loop feeds reasoning first precisely so this ordering holds.
+    #[test]
+    fn router_retires_splitter_before_content_of_the_same_delta() {
+        let (t, r) = drain(vec![
+            ("reasoning", "think think"),
+            ("content", "<think>answer text"),
+        ]);
+        assert_eq!(t, "answer text");
+        assert_eq!(r, "think think");
+    }
+
+    // A reasoning field arriving after the splitter already buffered content
+    // must not lose that content.
+    #[test]
+    fn router_flushes_buffered_content_when_retiring_splitter() {
+        let (t, r) = drain(vec![
+            ("content", "hello <thi"),
+            ("reasoning", "late reasoning"),
+            ("content", " world"),
+        ]);
+        assert_eq!(t, "hello <thi world");
+        assert_eq!(r, "late reasoning");
+    }
+
+    // An empty reasoning field is not evidence that the server splits reasoning
+    // itself, so it must leave the inline splitter in place.
+    #[test]
+    fn router_ignores_empty_reasoning_chunks() {
+        let (t, r) = drain(vec![
+            ("reasoning", ""),
+            ("content", "<think>pondering</think>the answer"),
+        ]);
+        assert_eq!(t, "the answer");
+        assert_eq!(r, "pondering");
+    }
+
+    #[test]
+    fn router_passes_plain_content_through() {
+        let (t, r) = drain(vec![("content", "just an answer")]);
+        assert_eq!(t, "just an answer");
+        assert_eq!(r, "");
+    }
+
+    #[test]
+    fn extract_text_from_array_accepts_unknown_part_type_with_text_field() {
+        let content = json!([
+            {"type": "output_text", "text": "multimodal "},
+            {"type": "text", "text": "answer"}
+        ]);
+        assert_eq!(extract_text_from_content(&content), "multimodal answer");
     }
 }
