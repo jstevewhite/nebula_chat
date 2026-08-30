@@ -133,15 +133,16 @@ Improvements:
 ## Observability, debugging, and quality
 
 ### 17) Structured logging + user-visible diagnostics
-Backend uses `println!/eprintln!` with some `[DEBUG]` markers.
+**Partially shipped.** The backend now uses `tracing` rather than `println!`, and the
+**Trajectory** view (v0.10.0) covers most of the diagnostics panel: per-record model and
+provider, tool call arguments and *full* (untruncated) results, and failure status, all
+browsable per conversation.
 
-Improvements:
-- Use `tracing` + log levels.
-- Add an in-app “Diagnostics” panel:
-  - current provider, model
-  - last error
-  - MCP server statuses
-  - last tool call results (truncated)
+Still missing:
+- MCP server statuses in the same view.
+- A durable record of the request itself — Trajectory projects from persisted messages and
+  audit rows, so per-request stats (duration, tokens, cache hits) exist only for messages
+  generated since app start. See "Trajectory Recording Gaps" in `CLAUDE.md`.
 
 ### 18) Test coverage + CI sanity
 - Add Rust unit tests for:

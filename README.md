@@ -8,6 +8,15 @@ This code is mostly written by LLMs. See the HLD (`docs/nebula_hld_0.6.md`) for 
 
 **Current version:** `v0.9.5`
 
+### What's new in v0.10.0
+
+- **Trajectory view**: a new tab beside Chat that renders *mechanism* rather than conversation — every record in a conversation as a ledger row, with turn and request ordinals, nested tool calls, reasoning blocks, compaction summaries, folding, and search. Selecting a row opens an inspector with Summary / Payload / Result / Schema / Timing tabs: the exact arguments the model emitted, the full untruncated result, the tool's live JSON Schema, and failure status. Chat stays mounted underneath, so switching never interrupts streaming or a pending tool approval.
+- **Import Claude Code skills**: optionally pull the instruction skills already in `~/.claude/skills` into Nebula's skill catalogue, with a per-skill checklist in *Settings → Skills*. Skills are classified as instruction-style (imported) or doer-style (skipped, since they assume Claude Code's own tools), and Nebula's built-ins always win a slug collision.
+- **Generation info on hover**: hover a response to see the model, provider, and throughput that produced it.
+- **Merge system messages (per provider)**: an opt-in provider setting that collapses Nebula's several system messages (system prompt, skills, compaction summary) into one leading block, for servers whose chat template assumes exactly one system turn — vLLM in particular, which otherwise errors or silently drops the extras.
+- **"Extra High" reasoning effort**: the `xhigh` tier is now selectable for models that expose it.
+- **Fix — reasoning tags eating the answer**: on servers that split reasoning into `reasoning_content` but leak a stray opening `<think>` into the content stream, the whole answer was being routed into the reasoning pane, leaving the message body empty. Reasoning and inline-tag handling are now mutually exclusive, and Qwen3-style templates that emit only a closing `</think>` are handled too.
+
 ### What's new in v0.9.5
 
 - **Prompt caching**: requests are now built for prompt caching — a byte-stable `tools → system → history` prefix with deterministic tool ordering, and volatile per-turn context (date/time, tasks, memory) moved to a trailing reminder so it no longer invalidates the cache. On Anthropic this adds explicit `cache_control` breakpoints (system, tools, and the conversation prefix); OpenAI/DeepSeek benefit automatically. In practice it sharply cuts input-token cost on multi-turn chats and large tool sets — a ~97% cache-read ratio is typical on Anthropic.
@@ -107,6 +116,7 @@ Skills are user-editable markdown files containing imperative instructions ("how
 - When the model calls `use_skill <slug>`, the body of that skill is loaded into the conversation.
 - A filesystem watcher reloads changes live; edit a skill in your editor and the next turn picks it up.
 - Built-ins are restored (re-materialized from the binary) on startup; user skills are yours to keep. Ships with `code-review`, `summarize-conversation`, `debug-help`, `skill-architect`, `mcp-diagnostics`, `explain-code`, `readme-pro`, and `nebula-setup`.
+- **Import from Claude Code**: optionally adopt the instruction skills in `~/.claude/skills`, chosen per-skill in *Settings → Skills*. Doer-style skills that assume Claude Code's own tools are classified out; Nebula's built-ins win any slug collision.
 - **Built-ins are read-only**: built-in skills and system prompts show a **BUILT IN** badge with disabled editor fields. Use **Clone to edit** to spin off a user-owned copy you can change.
 
 ### System Prompts
@@ -137,8 +147,9 @@ The active system prompt is managed in *Settings → Prompts*. Nebula ships a bu
 - **Tokens-per-second**: live throughput display for streaming responses.
 - **Per-message timestamps**: optional, toggleable in Appearance settings.
 - **Stop generation**: instantly abort long-running LLM responses with a dedicated stop button.
+- **Trajectory**: a second view of the conversation, in Session order, showing what actually happened — tool-call arguments and full results, failures, reasoning, compaction summaries, and the turn/request structure that produced them. Read-only; it records rather than intercepts.
 - **Right rail**: a single collapsible right-hand rail with **Tools** and **Memory** tabs (Memory shows the exact context being injected) plus a **Tasks** slab that auto-appears when the conversation has a checklist. Collapsed / active-tab state persists across sessions.
-- **Inline `<think>` parsing**: streamed `<think>...</think>` blocks are extracted into the reasoning channel automatically.
+- **Inline `<think>` parsing**: streamed `<think>...</think>` blocks are extracted into the reasoning channel automatically. Providers that supply a dedicated `reasoning_content` field take precedence — the inline splitter stands down, so a leaked tag can't swallow the answer.
 - **Slash commands**: a client-side command palette opens when you type `/` in the composer (or press `/` while focused in the conversation list sidebar). Includes `/help` (lists every command), `/new [title]` (start a new conversation), `/model [name]` (list models or switch by name / id substring), `/clear` (clear the composer), `/remember <text>` (explicit fact extraction), `/recall <query>` (hybrid semantic + BM25 search across your memory docs), `/facts [entity]` (list user-profile facts or facts about a specific entity), `/search <query>` (full-text search across all conversations), `/skills [slug]` (browse the skill catalogue or read a single skill body), and `/skill <slug>` (load a skill's body into the current conversation as context). Commands run client-side or against the local backend and never trigger an LLM round-trip.
 
 ## Architecture
