@@ -1,9 +1,11 @@
 import { useState, useEffect } from "react";
 import ChatInterface from "./components/ChatInterface";
+import TrajectoryView from "./components/TrajectoryView";
+import type { GenerationStats } from "./components/TrajectoryView";
 import SettingsPage from "./components/SettingsPage";
 import ConversationList from "./components/ConversationList";
 import RightRail from "./components/RightRail";
-import { Eye, EyeOff, MessageSquare, Settings } from "lucide-react";
+import { Eye, EyeOff, MessageSquare, Settings, Route } from "lucide-react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import AppIcon from "../nebula.png";
@@ -17,9 +19,16 @@ interface Conversation {
 
 export default function App() {
   const [activeTab, setActiveTab] = useState<"chat" | "settings">("chat");
+  // Which view owns the conversation pane. Chat stays mounted underneath so
+  // in-flight streaming and tool approvals survive a switch to Trajectory.
+  const [convView, setConvView] = useState<"chat" | "trajectory">("chat");
   const [activeConvId, setActiveConvId] = useState<string | null>(null);
   const [contextInspectionEnabled, setContextInspectionEnabled] = useState(false);
   const [recentMemories, setRecentMemories] = useState<string[]>([]);
+  // Generation stats are live-only (never persisted), so we hold them here to
+  // share the one copy between Chat and Trajectory.
+  const [messageStats, setMessageStats] = useState<Record<string, GenerationStats>>({});
+  const [trajectoryRefresh, setTrajectoryRefresh] = useState(0);
 
   useEffect(() => {
     // Initial load: Get conversations or create one
@@ -156,7 +165,38 @@ export default function App() {
             onCreate={handleNewChat}
           />
           <div className="flex-1 flex flex-col h-full overflow-hidden">
-            <ChatInterface conversationId={activeConvId} onCreateConversation={handleCreateConversation} />
+            {/* Conversation view switch */}
+            <div className="flex items-center gap-1 px-3 py-1.5 border-b border-[var(--color-border-primary)] bg-[var(--color-bg-secondary)] shrink-0">
+              <ConvViewTab
+                label="Chat"
+                icon={<MessageSquare size={13} />}
+                active={convView === "chat"}
+                onClick={() => setConvView("chat")}
+              />
+              <ConvViewTab
+                label="Trajectory"
+                icon={<Route size={13} />}
+                active={convView === "trajectory"}
+                onClick={() => setConvView("trajectory")}
+              />
+            </div>
+
+            <div className={convView === "chat" ? "flex-1 flex flex-col min-h-0 overflow-hidden" : "hidden"}>
+              <ChatInterface
+                conversationId={activeConvId}
+                onCreateConversation={handleCreateConversation}
+                onStatsUpdate={(id, stats) => setMessageStats((prev) => ({ ...prev, [id]: stats }))}
+                onHistoryChanged={() => setTrajectoryRefresh((n) => n + 1)}
+              />
+            </div>
+
+            <div className={convView === "trajectory" ? "flex-1 flex min-h-0 overflow-hidden" : "hidden"}>
+              <TrajectoryView
+                conversationId={activeConvId}
+                messageStats={messageStats}
+                refreshKey={trajectoryRefresh}
+              />
+            </div>
           </div>
         </div>
 
@@ -167,5 +207,29 @@ export default function App() {
         <RightRail recentMemories={recentMemories} conversationId={activeConvId} />
       </div>
     </div>
+  );
+}
+
+interface ConvViewTabProps {
+  label: string;
+  icon: React.ReactNode;
+  active: boolean;
+  onClick: () => void;
+}
+
+function ConvViewTab({ label, icon, active, onClick }: ConvViewTabProps) {
+  return (
+    <button
+      onClick={onClick}
+      aria-pressed={active}
+      className={`flex items-center gap-1.5 px-3 py-1 rounded-md text-xs font-semibold transition-colors ${
+        active
+          ? "bg-[var(--color-bg-primary)] text-[var(--color-text-primary)]"
+          : "text-[var(--color-text-secondary)] hover:bg-[var(--color-bg-tertiary)]"
+      }`}
+    >
+      {icon}
+      {label}
+    </button>
   );
 }

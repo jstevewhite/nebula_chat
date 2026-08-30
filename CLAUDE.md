@@ -83,6 +83,7 @@ The backend is organized into these modules:
   - `PromptsSettings.tsx`: System message (prompt) management
   - `SkillsSettings.tsx`: Skill management UI
   - `ThemeSelector.tsx`: Theme picker
+  - `TrajectoryView.tsx`: The Trajectory tab — an explorable ledger of every record in a conversation (system/user/assistant/thinking/tool rows, turn and request ordinals, nested tool calls, folding, search) with a resizable inspector exposing Summary / Payload / Result / Schema / Timing per record. Sits beside Chat in the conversation pane; both stay mounted so switching never interrupts streaming.
   - `RightRail.tsx` / `TasksPanel.tsx` / `MemoryPanel.tsx`: Collapsible right rail — Tools/Memory tabs plus the auto-appearing Tasks checklist and the live memory-injection view
 
 ### Data Flow
@@ -123,6 +124,31 @@ Example MCP server configs:
 }
 ```
 
+### Trajectory Recording Gaps
+
+`TrajectoryView` projects its ledger from what is already persisted — `messages`
+(role, content, `tool_calls`, `tool_call_id`, `reasoning_content`) plus the
+`tool_executions` audit rows (full result JSON and failure status) — and reads
+live tool schemas from `get_tools`.
+
+Not yet recorded, so the inspector degrades explicitly rather than fabricating:
+
+- **Per-request stats.** `stream-stats` carries model, provider, `duration_ms`
+  and `total_tokens`, but is never persisted; the Timing tab therefore only has
+  data for messages generated since the app started.
+- **Prompt/completion token split and cache hits.** Anthropic usage is
+  `println!`-ed in `llm/anthropic.rs`, not returned through `LlmProvider`.
+- **TTFT.** Not measured, so assistant spans cannot be split into
+  time-to-first-token and decoding.
+- **Request entities.** There is no record of a provider round trip as such —
+  no system-prompt snapshot, generation options, or compaction request — so
+  request ordinals are derived from assistant message order.
+- **Sub-second timestamps.** Both `messages` and `tool_executions` use
+  `datetime('now')`, so same-second events are ordered by rowid.
+
+Closing these requires a recording layer in the Rust side (a `requests` table
+plus `LlmProvider` returning usage), not UI work.
+
 ### Settings Management
 
 - Location: Platform-specific config dir derived from the Tauri bundle identifier (`~/.config/com.stwhite.nebula/settings.json` on Linux)
@@ -158,4 +184,5 @@ The **Memory Sidecar** runs in-process (not via MCP for performance) and has two
 
 - **Frontend**: No test suite currently. Manual testing via `npm run tauri dev`.
 - **Backend**: Run `cargo test` in `src-tauri/`. Tests cover core logic in `mcp/`, `memory/`, and `llm/` modules.
+- **Offline builds**: `fastembed` pulls ONNX Runtime via `ort`, which downloads a static binary at build time. Where that fetch is blocked, build and test with `cargo build --no-default-features --features tauri-default`.
 - **Integration**: Test MCP integration with reference servers like `@modelcontextprotocol/server-filesystem`.
