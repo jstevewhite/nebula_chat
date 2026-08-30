@@ -23,7 +23,9 @@ import {
  *
  * Data sources, and their limits:
  *   - `get_chat_history`  → roles, content, tool_calls, tool_call_id,
- *                           reasoning_content, attachments, created_at.
+ *                           reasoning_content, attachments, created_at. Note
+ *                           that compaction summaries come back under the
+ *                           `system_summary` role, not `system`.
  *   - `get_conversation_tool_executions` → the audit rows, which carry the full
  *                           result JSON and the execution status. These are the
  *                           only place a *failed* call is recorded.
@@ -41,7 +43,7 @@ interface ToolCall {
 
 interface Message {
     id?: string;
-    role: "user" | "assistant" | "system" | "tool";
+    role: "user" | "assistant" | "system" | "system_summary" | "tool";
     content: string | null;
     tool_calls?: ToolCall[];
     tool_call_id?: string;
@@ -78,7 +80,7 @@ export interface GenerationStats {
     provider: string;
 }
 
-type RowKind = "system" | "user" | "assistant" | "reasoning" | "tool";
+type RowKind = "system" | "summary" | "user" | "assistant" | "reasoning" | "tool";
 
 /**
  * One ledger row. `turn` increments on each user message and `request` on each
@@ -372,6 +374,24 @@ function projectRows(
             return;
         }
 
+        // Compaction writes its summary back as a `system_summary` message. It
+        // never appears in Chat, but it changes what every later request sees,
+        // so the ledger would be lying by omission without it.
+        if (m.role === "system_summary") {
+            rows.push({
+                key: baseKey,
+                kind: "summary",
+                turn: turn || 1,
+                depth: 0,
+                label: "SUMMARY",
+                preview: collapse(m.content ?? ""),
+                message: m,
+                failed: false,
+                messageId: m.id,
+            });
+            return;
+        }
+
         if (m.role === "user") {
             turn += 1;
             rows.push({
@@ -605,6 +625,7 @@ const ROLE_TONE: Record<RowKind, string> = {
     // Low-emphasis hues that aid scanning without borrowing success/error
     // meaning — failure is signalled by the dedicated failed styling instead.
     system: "text-violet-300/80 bg-violet-400/10",
+    summary: "text-fuchsia-300/80 bg-fuchsia-400/10",
     user: "text-sky-300/80 bg-sky-400/10",
     assistant: "text-emerald-300/80 bg-emerald-400/10",
     reasoning: "text-amber-300/80 bg-amber-400/10",
