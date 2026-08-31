@@ -69,13 +69,6 @@ impl Librarian {
         })
     }
 
-    pub fn save_interaction(&self, conversation_id: &str, role: &str, content: &str) -> Result<()> {
-        let (id, created_at) = self.sqlite.save_message(conversation_id, role, content)?;
-        self.tantivy
-            .add_document(conversation_id, role, content, &id, &created_at)?;
-        Ok(())
-    }
-
     pub fn save_summary(
         &self,
         conversation_id: &str,
@@ -186,10 +179,6 @@ impl Librarian {
             self.tantivy.delete_by_message_id(id)?;
         }
         Ok(())
-    }
-
-    pub fn get_context(&self, conversation_id: &str) -> Result<Vec<(String, String)>> {
-        self.sqlite.get_history(conversation_id, 20)
     }
 
     // New Conversation Management Methods

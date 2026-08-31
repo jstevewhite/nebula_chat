@@ -6,7 +6,7 @@ without re-reading the whole branch history.
 ## memory3 Phase 5 — deferred features
 
 Phases 0–4 of the memory redesign shipped on `claude/redesign-memory-system-haxAt`
-(see `docs/memory3-redesign.md` §16 for the full plan). These were intentionally
+(see `docs/archive/memory3-redesign.md` §16 for the full plan). These were intentionally
 deferred at the time as "if needed" and remain unimplemented. Each entry below
 has goal, files to touch, sketch of approach, and the gotchas worth knowing.
 

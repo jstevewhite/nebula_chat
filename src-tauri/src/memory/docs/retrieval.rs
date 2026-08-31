@@ -3,7 +3,7 @@
 
 use anyhow::{Context, Result};
 use rayon::prelude::*;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{Arc, RwLock};
 use tantivy::collector::TopDocs;
@@ -372,10 +372,4 @@ pub fn load_cache_entries(
     for (cid, did, emb) in entries {
         guard.upsert(cid, &did, emb);
     }
-}
-
-/// Resolve unique doc IDs present in a candidate list. Used by callers that
-/// want to expand chunk hits into doc-level scores.
-pub fn unique_doc_ids(list: &[(i64, String, f32)]) -> HashSet<String> {
-    list.iter().map(|(_, d, _)| d.clone()).collect()
 }

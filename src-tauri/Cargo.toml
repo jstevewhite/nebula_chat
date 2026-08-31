@@ -50,7 +50,6 @@ tauri-plugin-fs = "2"
 fastembed = { version = "4", optional = true }
 rayon = "1.10"
 notify = "6"
-gray_matter = "0.2"
 serde_yaml = "0.9"
 regex = "1"
 sha2 = "0.10"

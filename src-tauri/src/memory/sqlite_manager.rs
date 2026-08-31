@@ -699,104 +699,6 @@ impl SqliteManager {
         Ok(out)
     }
 
-    /// Migration for compaction checkpoints table.
-    /// Enables resumable compaction for large conversations.
-    pub fn migrate_compaction_checkpoints_v1(&self) -> Result<()> {
-        self.conn.execute(
-            "CREATE TABLE IF NOT EXISTS compaction_checkpoints (
-                conversation_id TEXT NOT NULL,
-                phase TEXT NOT NULL,
-                last_processed_index INTEGER NOT NULL DEFAULT 0,
-                last_message_id TEXT,
-                status TEXT NOT NULL DEFAULT 'in_progress',
-                error_message TEXT,
-                created_at TEXT NOT NULL,
-                updated_at TEXT NOT NULL,
-                PRIMARY KEY (conversation_id, phase),
-                FOREIGN KEY(conversation_id) REFERENCES conversations(id)
-            )",
-            [],
-        )?;
-        Ok(())
-    }
-
-    pub fn save_compaction_checkpoint(
-        &self,
-        conversation_id: &str,
-        phase: &str,
-        last_processed_index: usize,
-        last_message_id: Option<&str>,
-    ) -> Result<()> {
-        let now = chrono::Utc::now().to_rfc3339();
-        self.conn.execute(
-            "INSERT OR REPLACE INTO compaction_checkpoints
-             (conversation_id, phase, last_processed_index, last_message_id, status, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, 'in_progress', ?5, ?6)",
-            params![
-                conversation_id,
-                phase,
-                last_processed_index as i64,
-                last_message_id,
-                now,
-                now,
-            ],
-        )?;
-        Ok(())
-    }
-
-    pub fn get_compaction_checkpoint(
-        &self,
-        conversation_id: &str,
-        phase: &str,
-    ) -> Result<Option<(usize, Option<String>, String)>> {
-        let mut stmt = self.conn.prepare(
-            "SELECT last_processed_index, last_message_id, status
-             FROM compaction_checkpoints WHERE conversation_id = ?1 AND phase = ?2",
-        )?;
-        stmt.query_row(params![conversation_id, phase], |row| {
-            Ok((
-                row.get::<_, i64>(0)? as usize,
-                row.get(1)?,
-                row.get(2)?,
-            ))
-        })
-        .optional()
-        .map_err(|e| e.into())
-    }
-
-    pub fn complete_compaction_checkpoint(&self, conversation_id: &str, phase: &str) -> Result<()> {
-        let now = chrono::Utc::now().to_rfc3339();
-        self.conn.execute(
-            "UPDATE compaction_checkpoints SET status = 'completed', updated_at = ?1
-             WHERE conversation_id = ?2 AND phase = ?3",
-            params![now, conversation_id, phase],
-        )?;
-        Ok(())
-    }
-
-    pub fn fail_compaction_checkpoint(
-        &self,
-        conversation_id: &str,
-        phase: &str,
-        error_message: &str,
-    ) -> Result<()> {
-        let now = chrono::Utc::now().to_rfc3339();
-        self.conn.execute(
-            "UPDATE compaction_checkpoints SET status = 'failed', error_message = ?1, updated_at = ?2
-             WHERE conversation_id = ?3 AND phase = ?4",
-            params![error_message, now, conversation_id, phase],
-        )?;
-        Ok(())
-    }
-
-    pub fn delete_compaction_checkpoint(&self, conversation_id: &str, phase: &str) -> Result<()> {
-        self.conn.execute(
-            "DELETE FROM compaction_checkpoints WHERE conversation_id = ?1 AND phase = ?2",
-            params![conversation_id, phase],
-        )?;
-        Ok(())
-    }
-
     pub fn list_conversations(&self) -> Result<Vec<(String, String, Option<String>, String)>> {
         let mut stmt = self.conn.prepare(
             "SELECT id, title, icon, created_at FROM conversations ORDER BY created_at DESC",
@@ -878,15 +780,6 @@ impl SqliteManager {
             // Insert new canonical fact.
             self.save_fact(fact)
         }
-    }
-
-    pub fn update_fact_confidence(&self, id: &str, confidence: f32) -> Result<()> {
-        let now = chrono::Utc::now().to_rfc3339();
-        self.conn.execute(
-            "UPDATE facts SET confidence = ?1, updated_at = ?2 WHERE id = ?3",
-            params![confidence, now, id],
-        )?;
-        Ok(())
     }
 
     pub fn delete_fact(&self, id: &str) -> Result<()> {
@@ -1517,14 +1410,6 @@ impl SqliteManager {
         Ok(report)
     }
 
-    /// Get count of tool call integrity issues
-    pub fn count_tool_call_integrity_issues(&self, conversation_id: &str) -> Result<usize> {
-        let report = self.check_tool_call_integrity(conversation_id)?;
-        Ok(report.tool_messages_without_id.len()
-            + report.orphaned_tool_executions.len()
-            + report.missing_tool_executions.len())
-    }
-
     pub fn get_oldest_messages(
         &self,
         conversation_id: &str,
@@ -1619,24 +1504,6 @@ impl SqliteManager {
             params![id, message_id, filename, media_type, data, is_binary, created_at],
         )?;
         Ok(())
-    }
-
-    pub fn get_attachments_for_message(
-        &self,
-        message_id: &str,
-    ) -> Result<Vec<(String, String, String, bool)>> {
-        let mut stmt = self.conn.prepare(
-            "SELECT filename, media_type, data, is_binary FROM attachments WHERE message_id = ?1",
-        )?;
-        let rows = stmt.query_map(params![message_id], |row| {
-            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
-        })?;
-
-        let mut attachments = Vec::new();
-        for row in rows {
-            attachments.push(row?);
-        }
-        Ok(attachments)
     }
 
     pub fn rename_conversation(&self, id: &str, new_title: &str) -> Result<()> {
@@ -2044,69 +1911,9 @@ mod tests {
         assert!(result.unwrap());
     }
 
-    #[test]
-    fn test_compaction_checkpoint_save_and_retrieve() {
-        let mgr = SqliteManager::new(":memory:").expect("in-memory sqlite");
-        let _ = mgr.migrate_compaction_checkpoints_v1();
-        let conv_id = mgr.init_conversation("test_conv").unwrap();
 
-        mgr.save_compaction_checkpoint(&conv_id, "compact_messages", 10, Some("msg_123"))
-            .unwrap();
 
-        let checkpoint = mgr.get_compaction_checkpoint(&conv_id, "compact_messages").unwrap();
-        assert!(checkpoint.is_some());
-        let (index, msg_id, status) = checkpoint.unwrap();
-        assert_eq!(index, 10);
-        assert_eq!(msg_id, Some("msg_123".to_string()));
-        assert_eq!(status, "in_progress");
-    }
 
-    #[test]
-    fn test_compaction_checkpoint_not_found() {
-        let mgr = SqliteManager::new(":memory:").expect("in-memory sqlite");
-        let _ = mgr.migrate_compaction_checkpoints_v1();
-        let conv_id = mgr.init_conversation("test_conv").unwrap();
-
-        let checkpoint = mgr.get_compaction_checkpoint(&conv_id, "nonexistent_phase").unwrap();
-        assert!(checkpoint.is_none());
-    }
-
-    #[test]
-    fn test_compaction_checkpoint_complete_and_delete() {
-        let mgr = SqliteManager::new(":memory:").expect("in-memory sqlite");
-        let _ = mgr.migrate_compaction_checkpoints_v1();
-        let conv_id = mgr.init_conversation("test_conv").unwrap();
-
-        mgr.save_compaction_checkpoint(&conv_id, "compact_messages", 5, None)
-            .unwrap();
-        mgr.complete_compaction_checkpoint(&conv_id, "compact_messages")
-            .unwrap();
-
-        let checkpoint = mgr.get_compaction_checkpoint(&conv_id, "compact_messages").unwrap();
-        let (_, _, status) = checkpoint.unwrap();
-        assert_eq!(status, "completed");
-
-        mgr.delete_compaction_checkpoint(&conv_id, "compact_messages")
-            .unwrap();
-        let checkpoint = mgr.get_compaction_checkpoint(&conv_id, "compact_messages").unwrap();
-        assert!(checkpoint.is_none());
-    }
-
-    #[test]
-    fn test_compaction_checkpoint_fail() {
-        let mgr = SqliteManager::new(":memory:").expect("in-memory sqlite");
-        let _ = mgr.migrate_compaction_checkpoints_v1();
-        let conv_id = mgr.init_conversation("test_conv").unwrap();
-
-        mgr.save_compaction_checkpoint(&conv_id, "compact_messages", 5, None)
-            .unwrap();
-        mgr.fail_compaction_checkpoint(&conv_id, "compact_messages", "Out of memory")
-            .unwrap();
-
-        let checkpoint = mgr.get_compaction_checkpoint(&conv_id, "compact_messages").unwrap();
-        let (_, _, status) = checkpoint.unwrap();
-        assert_eq!(status, "failed");
-    }
 
     #[test]
     fn test_tool_call_integrity_clean() {
@@ -2179,8 +1986,10 @@ mod tests {
             params![uuid::Uuid::new_v4().to_string(), conv_id, "tool", "tool result"],
         ).unwrap();
 
-        let count = mgr.count_tool_call_integrity_issues(&conv_id).unwrap();
-        assert_eq!(count, 1);
+        // Previously asserted against a count_* helper that had no production
+        // callers; the same condition is observable on the live report.
+        let report = mgr.check_tool_call_integrity(&conv_id).unwrap();
+        assert_eq!(report.tool_messages_without_id.len(), 1);
     }
 
     #[test]

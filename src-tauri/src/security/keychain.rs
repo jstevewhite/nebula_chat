@@ -26,10 +26,3 @@ pub fn get_secret(service: &str, username: &str) -> Result<Option<String>, Box<d
         Err(e) => Err(Box::new(e)),
     }
 }
-
-/// Delete a secret from the OS keychain.
-pub fn delete_secret(service: &str, username: &str) -> Result<(), Box<dyn Error>> {
-    let entry = Entry::new(service, username)?;
-    entry.delete_password()?;
-    Ok(())
-}

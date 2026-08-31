@@ -546,7 +546,7 @@ mod tests {
         // empty) and falls through to the invalid-model pass-through, returning the
         // original messages with no new summary. The pre-fix behaviour incorrectly
         // returned (Some(stale_summary), keep_raw) — exactly the silent data loss
-        // remediation.md flagged.
+        // docs/archive/remediation.md flagged.
         assert!(summary.is_none(), "Invalid model id should skip compaction, not emit a stale summary");
         assert_eq!(msgs.len(), 15, "Pass-through must return all original messages");
     }
