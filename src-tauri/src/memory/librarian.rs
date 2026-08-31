@@ -1,4 +1,4 @@
-use crate::memory::sqlite_manager::SqliteManager;
+use crate::memory::sqlite_manager::{SqliteManager, MAX_BATCH_SIZE};
 use crate::memory::tantivy_index::{SearchResult, TantivyIndex};
 use anyhow::Result;
 use std::sync::Arc;
@@ -111,8 +111,9 @@ impl Librarian {
             return Ok(());
         }
 
-        // Load messages to derive cascading deletions
-        let rows = self.sqlite.get_messages_by_ids(ids)?;
+        // Load messages to derive cascading deletions. Batched: `ids` is a
+        // whole conversation's worth on a bulk delete, past the IN-clause cap.
+        let rows = self.sqlite.get_messages_by_ids_batched(ids)?;
 
         // Collect tool_call_ids from the messages being deleted
         let mut tool_call_ids: Vec<String> = rows
@@ -138,19 +139,16 @@ impl Librarian {
 
         // Find tool messages that correspond to assistant tool_call_ids
         let mut child_tool_message_ids: Vec<String> = Vec::new();
-        if !tool_call_ids_from_assistants.is_empty() {
+        for batch in tool_call_ids_from_assistants.chunks(MAX_BATCH_SIZE) {
             let placeholders = std::iter::repeat("?")
-                .take(tool_call_ids_from_assistants.len())
+                .take(batch.len())
                 .collect::<Vec<_>>()
                 .join(",");
             let sql = format!(
                 "SELECT id FROM messages WHERE role = 'tool' AND tool_call_id IN ({})",
                 placeholders
             );
-            let params: Vec<&dyn ToSql> = tool_call_ids_from_assistants
-                .iter()
-                .map(|s| s as &dyn ToSql)
-                .collect();
+            let params: Vec<&dyn ToSql> = batch.iter().map(|s| s as &dyn ToSql).collect();
             let mut stmt = self.sqlite.conn.prepare(&sql)?;
             let rows = stmt.query_map(params.as_slice(), |row| row.get::<_, String>(0))?;
             for r in rows {
@@ -163,8 +161,10 @@ impl Librarian {
         all_ids.sort();
         all_ids.dedup();
 
-        // Attachments
-        self.sqlite.delete_attachments(&all_ids)?;
+        // Attachments. Use the chunking variant: a conversation can carry more
+        // than MAX_BATCH_SIZE ids, and the single-statement form rejects those
+        // outright rather than deleting them.
+        self.sqlite.delete_attachments_batched(&all_ids)?;
 
         // Facts provenance
         for id in &all_ids {
@@ -176,7 +176,7 @@ impl Librarian {
         tool_call_ids.sort();
         tool_call_ids.dedup();
         self.sqlite
-            .delete_tool_executions_by_tool_call_ids(&tool_call_ids)?;
+            .delete_tool_executions_batched(&tool_call_ids)?;
 
         // Delete messages
         self.sqlite.delete_messages(&all_ids)?;
@@ -466,6 +466,36 @@ mod tests {
             [],
         ).unwrap();
         lib
+    }
+
+    /// Regression: the cascade used to call the single-statement
+    /// `delete_attachments` / `delete_tool_executions_by_tool_call_ids`, whose
+    /// `IN (...)` clause is capped at MAX_BATCH_SIZE (1000). Deleting a
+    /// conversation larger than that failed with "exceeds maximum" and removed
+    /// nothing. The chunking variants make the size irrelevant.
+    #[tokio::test]
+    async fn delete_messages_cascade_handles_more_than_one_batch() {
+        let lib = fresh_lib();
+
+        // Comfortably past the 1000-id ceiling the old path tripped over.
+        let mut ids = Vec::new();
+        for i in 0..1500 {
+            let (id, _) = lib
+                .sqlite
+                .save_message("c1", "user", &format!("message {}", i))
+                .unwrap();
+            ids.push(id);
+        }
+        assert_eq!(ids.len(), 1500);
+
+        lib.delete_messages(&ids).expect("cascade must not reject a large batch");
+
+        let remaining = lib.sqlite.get_history("c1", 10_000).unwrap();
+        assert!(
+            remaining.is_empty(),
+            "expected every message deleted, {} remained",
+            remaining.len()
+        );
     }
 
     #[tokio::test]

@@ -6,7 +6,9 @@ use std::time::{Duration, Instant};
 
 use crate::memory::{Fact, NewFact, ObjectKind};
 
-const MAX_BATCH_SIZE: usize = 1000;
+/// Ceiling on parameters in a single `IN (...)` clause. Callers with an
+/// unbounded id list must chunk on this via a `*_batched` variant.
+pub(crate) const MAX_BATCH_SIZE: usize = 1000;
 const TOOL_CALL_CACHE_SIZE: usize = 1000;
 const TOOL_CALL_CACHE_TTL: Duration = Duration::from_secs(300);
 
@@ -186,10 +188,6 @@ impl SqliteManager {
             return Ok(());
         }
 
-        if message_ids.is_empty() {
-            return Ok(());
-        }
-
         for chunk in message_ids.chunks(MAX_BATCH_SIZE) {
             self.delete_attachments(chunk)?;
         }
@@ -219,6 +217,24 @@ impl SqliteManager {
         let mut out = Vec::new();
         for r in rows {
             out.push(r?);
+        }
+        Ok(out)
+    }
+
+    /// Chunking companion to `get_messages_by_ids`, whose single `IN (...)`
+    /// clause is capped at MAX_BATCH_SIZE. Callers working from a whole
+    /// conversation's id list must use this variant.
+    pub fn get_messages_by_ids_batched(
+        &self,
+        ids: &[String],
+    ) -> Result<Vec<(String, String, Option<String>, Option<String>)>> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let mut out = Vec::new();
+        for chunk in ids.chunks(MAX_BATCH_SIZE) {
+            out.extend(self.get_messages_by_ids(chunk)?);
         }
         Ok(out)
     }

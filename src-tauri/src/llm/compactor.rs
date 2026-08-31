@@ -1,8 +1,5 @@
-use crate::llm::anthropic::AnthropicProvider;
-use crate::llm::ollama::OllamaProvider;
-use crate::llm::openai::OpenAiProvider;
-use crate::llm::provider::{LlmProvider, Message};
-use crate::mcp::config::{ProviderType, Settings};
+use crate::llm::provider::Message;
+use crate::mcp::config::Settings;
 use anyhow::{Context, Result};
 use std::sync::Arc;
 use tokio::sync::Mutex;
@@ -294,7 +291,7 @@ impl Compactor {
         // code paths embed the name inside `provider`.
         let (provider, _model_name) = if let Some(mid) = model_id {
             if let Some((p, m)) = Self::parse_model_id(mid) {
-                (Self::create_provider(p, m, settings)?, m)
+                (crate::llm::factory::create_provider(p, m, settings)?, m)
             } else {
                 // Fallback to first available or error?
                 // Let's try to infer if it's a simple string
@@ -435,42 +432,6 @@ impl Compactor {
         }
     }
 
-    fn create_provider(
-        provider_id: &str,
-        model_name: &str,
-        settings: &Settings,
-    ) -> Result<Box<dyn LlmProvider + Send + Sync>> {
-        let config = settings
-            .providers
-            .get(provider_id)
-            .ok_or_else(|| anyhow::anyhow!("Provider '{}' not found", provider_id))?;
-
-        let provider: Box<dyn LlmProvider + Send + Sync> = match config.provider_type {
-            ProviderType::OpenAI | ProviderType::OpenAICompatible => {
-                let key = config.api_key.clone().unwrap_or_default();
-                let base_url = config.base_url.clone();
-                Box::new(OpenAiProvider::new(key, base_url, model_name.to_string()))
-            }
-            ProviderType::Anthropic => {
-                let key = config.api_key.clone().unwrap_or_default();
-                let base_url = config.base_url.clone();
-                Box::new(AnthropicProvider::new(
-                    key,
-                    base_url,
-                    model_name.to_string(),
-                ))
-            }
-            ProviderType::Ollama => {
-                let base_url = config
-                    .base_url
-                    .clone()
-                    .unwrap_or("http://localhost:11434".to_string());
-                Box::new(OllamaProvider::new(base_url, model_name.to_string()))
-            }
-        };
-
-        Ok(provider)
-    }
 }
 
 #[cfg(test)]
