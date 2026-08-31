@@ -70,6 +70,17 @@ The backend is organized into these modules:
 - **`skills/`** - User-editable instruction bundles surfaced via the `use_skill` / `list_skills` tools (`store.rs`, `builtins.rs`, `tools.rs`, `watcher.rs`, `api.rs`)
 - **`tasks/`** - Per-conversation task checklists backing the `update_tasks` tool and the Tasks panel
 - **`security/`** - OS keychain integration (`keychain.rs`) for API-key storage
+- **`commands/`** - The Tauri IPC surface, one module per domain. `lib.rs` keeps only `AppState`, embedder setup and `run()`; every `#[tauri::command]` lives here:
+  - `chat.rs`: the streaming send loop (`send_message`), its pruning helper, title generation, stream lifecycle
+  - `conversations.rs`: conversation/message CRUD and history retrieval
+  - `tools.rs`: tool discovery, `execute_tool`, and the enable/auto-approve policy surface
+  - `mcp_servers.rs`: MCP server add/edit/remove/restart/enumerate
+  - `settings.rs`: settings, theme, model discovery, system prompts
+  - `memory.rs`: memory3 docs, KG facts, fact extraction, search index
+  - `skills.rs` / `tasks.rs` / `transfer.rs` (import/export) / `app.rs` (storage paths, image proxy)
+
+  Command names are derived from the function name, not the module path, so the
+  invoke names the frontend uses are independent of this layout.
 
 **2. React Frontend (`src/`)**
 
@@ -88,7 +99,7 @@ The backend is organized into these modules:
 
 ### Data Flow
 
-1. **User Message** → `ChatInterface.tsx` → Tauri IPC → `lib.rs` commands
+1. **User Message** → `ChatInterface.tsx` → Tauri IPC → `commands/chat.rs`
 2. **Context Assembly**:
    - `ContextManager` retrieves conversation history from `Librarian`
    - The memory3 `DocStore` deterministically auto-injects the top-recall doc body plus top knowledge-graph facts (token-budgeted, score-floored; no secondary LLM call)
@@ -105,7 +116,7 @@ Nebula acts as an **MCP Host**:
 - Tools from all connected servers are merged and presented to the LLM
 - Human-in-the-loop approval for tool execution; `auto_approve` and `auto_approve_tools` on each server config customize the policy
 
-**Enable/disable mechanism.** There is no per-server `enabled` flag on `McpServerConfig`. The settings UI disables a "server" by adding all of its tool names to the top-level `Settings.disabled_tools` list (see `toggle_tool_list` in `lib.rs`). The server process stays connected; its tools are filtered out before being exposed to the LLM. To remove a server entirely, delete its entry from `mcp_servers`.
+**Enable/disable mechanism.** There is no per-server `enabled` flag on `McpServerConfig`. The settings UI disables a "server" by adding all of its tool names to the top-level `Settings.disabled_tools` list (see `toggle_tool_list` in `commands/tools.rs`). The server process stays connected; its tools are filtered out before being exposed to the LLM. To remove a server entirely, delete its entry from `mcp_servers`.
 
 Example MCP server configs:
 ```json

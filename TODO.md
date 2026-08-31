@@ -25,7 +25,7 @@ docs that the link graph starts paying off for
   `doc_suggest_links_tool()` descriptor, append to `ALL_NAMES` and `build_all()`.
 - `src-tauri/src/memory/docs/mod.rs` — add `DocStore::suggest_links(id, k)`
   method.
-- `src-tauri/src/lib.rs::dispatch_memory_tool` — add the new branch.
+- `src-tauri/src/commands/tools.rs::dispatch_memory_tool` — add the new branch.
 - `src/components/ChatInterface.tsx` — add the new name to `MEMORY_TOOL_NAMES`
   so the auto-approve toggle covers it.
 
