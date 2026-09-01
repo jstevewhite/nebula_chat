@@ -112,6 +112,7 @@ The backend is organized into these modules:
 
 Nebula acts as an **MCP Host**:
 - Supports three transports: `Stdio` (subprocess), `Sse` (server-sent events), and `StreamableHttp` (streamable HTTP). See [`McpTransport`](src-tauri/src/mcp/config.rs) for the exact shapes.
+- **`Sse` vs `StreamableHttp` are different wire protocols, not styles of the same one.** `StreamableHttp` POSTs JSON-RPC to the configured URL. Legacy `Sse` is GET-first and uses *two* URLs: the client opens the event stream, the server answers with an `endpoint` event naming a separate POST URL (usually carrying a session id in its query string), and messages go there. POSTing to the stream URL is what a `405 Method Not Allowed` on connect means. Both flavours share `SseTransport` in `mcp/client.rs`, switched by `is_streamable_http`; `tests/sse_transport_test.rs` pins both handshakes against fake servers.
 - MCP servers configured in `settings.json` (`mcp_servers` section)
 - Tools from all connected servers are merged and presented to the LLM
 - Human-in-the-loop approval for tool execution; `auto_approve` and `auto_approve_tools` on each server config customize the policy

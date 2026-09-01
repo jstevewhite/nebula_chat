@@ -80,17 +80,36 @@ impl Transport for StdioTransport {
     }
 }
 
+/// Shared transport for the two HTTP-based MCP flavours, which differ in where
+/// JSON-RPC messages are POSTed:
+///
+/// * **StreamableHttp** posts to the configured URL directly.
+/// * **Legacy HTTP+SSE** is GET-first: the client opens the event stream, the
+///   server replies with an `endpoint` event naming a *different* URL (usually
+///   carrying a session id in its query string), and every message is posted
+///   there. Posting to the stream URL itself yields 405 Method Not Allowed.
 struct SseTransport {
     url: String,
     client: HttpClient,
     headers: HeaderMap,
     session_id: Arc<Mutex<Option<String>>>,
+    /// Where to POST. Seeded with `url` for StreamableHttp; for legacy SSE it
+    /// stays `None` until the server's `endpoint` event arrives.
+    post_url: Arc<Mutex<Option<String>>>,
+    /// Sync mirror of `post_url.is_some()`, so `is_connected` needs no await.
+    endpoint_ready: Arc<AtomicBool>,
+    /// Woken when `post_url` is populated, so a send issued before the
+    /// handshake completes waits rather than failing.
+    endpoint_notify: Arc<tokio::sync::Notify>,
     sse_handle: Arc<std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>>,
     pending: Arc<Mutex<HashMap<String, oneshot::Sender<Result<Value>>>>>,
     shutdown_flag: Arc<AtomicBool>,
     disconnected_flag: Arc<AtomicBool>,
     is_streamable_http: bool, // true for StreamableHTTP (NDJSON), false for SSE
 }
+
+/// How long a send waits for the legacy-SSE `endpoint` event before giving up.
+const ENDPOINT_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 
 fn build_header_map(headers: &HashMap<String, String>) -> Result<HeaderMap> {
     let mut map = HeaderMap::new();
@@ -105,7 +124,7 @@ fn build_header_map(headers: &HashMap<String, String>) -> Result<HeaderMap> {
 }
 
 impl SseTransport {
-    fn start_sse_loop(&self, session_id_val: String) {
+    fn start_sse_loop(&self, session_id_val: Option<String>) {
         let client = self.client.clone();
         let url = self.url.clone();
         let headers = self.headers.clone();
@@ -113,6 +132,9 @@ impl SseTransport {
         let session_id_str = session_id_val.clone(); // Keep for retries
         let shutdown_flag = self.shutdown_flag.clone();
         let is_streamable_http = self.is_streamable_http;
+        let post_url = self.post_url.clone();
+        let endpoint_ready = self.endpoint_ready.clone();
+        let endpoint_notify = self.endpoint_notify.clone();
 
         let mut handle_guard = self.sse_handle.lock().unwrap();
         if handle_guard.is_some() {
@@ -130,11 +152,13 @@ impl SseTransport {
                     return;
                 }
 
-                let req_builder = client
+                let mut req_builder = client
                     .get(&url)
                     .headers(headers.clone())
-                    .header("Accept", "text/event-stream")
-                    .header("mcp-session-id", &session_id_str);
+                    .header("Accept", "text/event-stream");
+                if let Some(sid) = &session_id_str {
+                    req_builder = req_builder.header("mcp-session-id", sid);
+                }
 
                 match req_builder.send().await {
                     Ok(response) => {
@@ -192,7 +216,9 @@ impl SseTransport {
                                                 }
                                             }
                                         } else {
-                                            // SSE format: Process buffer for events delimited by \n\n
+                                            // SSE: events are blocks of field lines terminated by
+                                            // a blank line. The event *name* matters here, because
+                                            // `endpoint` carries the POST URL rather than JSON-RPC.
                                             while let Some(idx) =
                                                 buffer.windows(2).position(|w| w == b"\n\n")
                                             {
@@ -200,25 +226,64 @@ impl SseTransport {
                                                     buffer.drain(0..idx + 2).collect::<Vec<u8>>();
                                                 let s = String::from_utf8_lossy(&event_bytes);
 
-                                                // Naive parser for "data: " lines within the chunk
+                                                let mut event_name: Option<String> = None;
+                                                let mut data_lines: Vec<String> = Vec::new();
                                                 for line in s.lines() {
-                                                    tracing::debug!("SSE line received: {}", line);
-                                                    if let Some(data) = line.strip_prefix("data: ") {
-                                                        tracing::debug!("SSE data payload: {}", data);
-                                                        // Handle [DONE] or other messages if relevant, mostly JSON
-                                                        if let Ok(resp) =
-                                                            serde_json::from_str::<JsonRpcResponse>(
+                                                    let line = line.trim_end_matches('\r');
+                                                    if line.starts_with(':') {
+                                                        continue; // comment / keep-alive
+                                                    }
+                                                    if let Some(v) = line.strip_prefix("event:") {
+                                                        event_name = Some(v.trim().to_string());
+                                                    } else if let Some(v) = line.strip_prefix("data:") {
+                                                        // A single optional space after the colon
+                                                        // is part of the framing, not the payload.
+                                                        data_lines
+                                                            .push(v.strip_prefix(' ').unwrap_or(v).to_string());
+                                                    }
+                                                }
+                                                if data_lines.is_empty() {
+                                                    continue;
+                                                }
+                                                let data = data_lines.join("\n");
+
+                                                if event_name.as_deref() == Some("endpoint") {
+                                                    // The POST target, often relative and carrying
+                                                    // the session id as a query parameter.
+                                                    match reqwest::Url::parse(&url)
+                                                        .and_then(|base| base.join(data.trim()))
+                                                    {
+                                                        Ok(resolved) => {
+                                                            tracing::info!(
+                                                                "SSE endpoint advertised: {}",
+                                                                resolved
+                                                            );
+                                                            *post_url.lock().await =
+                                                                Some(resolved.to_string());
+                                                            endpoint_ready
+                                                                .store(true, Ordering::Relaxed);
+                                                            endpoint_notify.notify_waiters();
+                                                        }
+                                                        Err(e) => {
+                                                            tracing::error!(
+                                                                "Unusable endpoint event '{}': {}",
                                                                 data,
-                                                            )
-                                                        {
-                                                            tracing::info!("Received JSON-RPC response: id={:?}, has_result={}, has_error={}",
-                                                                resp.id, resp.result.is_some(), resp.error.is_some());
-                                                            McpClient::handle_response(resp, &pending)
-                                                                .await;
-                                                        } else {
-                                                            tracing::warn!("Failed to parse SSE data as JSON-RPC: {}", data);
+                                                                e
+                                                            );
                                                         }
                                                     }
+                                                    continue;
+                                                }
+
+                                                tracing::debug!("SSE data payload: {}", data);
+                                                if let Ok(resp) =
+                                                    serde_json::from_str::<JsonRpcResponse>(&data)
+                                                {
+                                                    tracing::info!("Received JSON-RPC response: id={:?}, has_result={}, has_error={}",
+                                                        resp.id, resp.result.is_some(), resp.error.is_some());
+                                                    McpClient::handle_response(resp, &pending).await;
+                                                } else {
+                                                    tracing::warn!("Failed to parse SSE data as JSON-RPC: {}", data);
                                                 }
                                             }
                                         }
@@ -232,6 +297,14 @@ impl SseTransport {
                                         break; // Break inner loop to reconnect
                                     }
                                 }
+                            }
+
+                            // The endpoint the server named belongs to the
+                            // connection that just ended; a reconnect will be
+                            // told a new one.
+                            if !is_streamable_http {
+                                *post_url.lock().await = None;
+                                endpoint_ready.store(false, Ordering::Relaxed);
                             }
                         }
                     }
@@ -249,6 +322,36 @@ impl SseTransport {
     }
 }
 
+impl SseTransport {
+    /// The URL to POST this message to. StreamableHttp posts to the configured
+    /// URL; legacy SSE must wait for the server to name its endpoint, which
+    /// arrives on the event stream shortly after it opens.
+    async fn resolve_post_url(&self) -> Result<String> {
+        if self.is_streamable_http {
+            return Ok(self.url.clone());
+        }
+
+        let deadline = tokio::time::Instant::now() + ENDPOINT_WAIT;
+        loop {
+            // Register interest before checking, so an endpoint arriving
+            // between the check and the wait cannot be missed.
+            let notified = self.endpoint_notify.notified();
+            if let Some(u) = self.post_url.lock().await.clone() {
+                return Ok(u);
+            }
+            if tokio::time::timeout_at(deadline, notified).await.is_err() {
+                return Err(anyhow::anyhow!(
+                    "timed out after {:?} waiting for the MCP `endpoint` event from {}. \
+                     The server did not advertise a message endpoint — if it speaks \
+                     streamable HTTP rather than SSE, configure it as StreamableHttp.",
+                    ENDPOINT_WAIT,
+                    self.url
+                ));
+            }
+        }
+    }
+}
+
 #[async_trait::async_trait]
 impl Transport for SseTransport {
     async fn send(&self, req: JsonRpcRequest) -> Result<()> {
@@ -259,8 +362,11 @@ impl Transport for SseTransport {
             guard.clone()
         };
 
+        let target = self.resolve_post_url().await?;
+        tracing::debug!("POSTing to {}", target);
+
         let mut req_builder = client
-            .post(&self.url)
+            .post(&target)
             .headers(self.headers.clone())
             .header("Accept", "application/json, text/event-stream")
             .json(&req);
@@ -281,17 +387,14 @@ impl Transport for SseTransport {
                     *guard = Some(new_sid.clone());
                     // Start/Restart SSE loop
                     tracing::info!("Starting SSE loop with session ID: {}", new_sid);
-                    self.start_sse_loop(new_sid);
+                    self.start_sse_loop(Some(new_sid));
                 }
             }
         } else {
-            // Only warn for traditional SSE transports that require session IDs
-            // StreamableHTTP transports can work without session IDs
-            if !self.is_streamable_http {
-                tracing::warn!("No mcp-session-id header in POST response from {}", self.url);
-            } else {
-                tracing::debug!("StreamableHTTP transport - no session ID required");
-            }
+            // Neither flavour requires this header: StreamableHTTP may omit it,
+            // and legacy SSE carries the session in the endpoint URL's query
+            // string instead.
+            tracing::debug!("No mcp-session-id header in POST response from {}", target);
         }
 
         if response.status().is_success() {
@@ -364,8 +467,11 @@ impl Transport for SseTransport {
         if self.is_streamable_http {
             !self.disconnected_flag.load(Ordering::Relaxed)
         } else {
-            let guard = self.sse_handle.lock().unwrap();
-            guard.is_some() && !self.disconnected_flag.load(Ordering::Relaxed)
+            // The loop is spawned up front, so its handle proves nothing. The
+            // endpoint event is what says the server actually completed the
+            // SSE handshake.
+            self.endpoint_ready.load(Ordering::Relaxed)
+                && !self.disconnected_flag.load(Ordering::Relaxed)
         }
     }
 
@@ -519,17 +625,27 @@ impl McpClient {
                 let shutdown_flag = Arc::new(AtomicBool::new(false));
                 let disconnected_flag = Arc::new(AtomicBool::new(false));
 
-                Arc::new(SseTransport {
+                let transport = SseTransport {
                     url: url.clone(),
                     client,
                     headers,
                     session_id,
+                    // Unknown until the server's `endpoint` event arrives.
+                    post_url: Arc::new(Mutex::new(None)),
+                    endpoint_ready: Arc::new(AtomicBool::new(false)),
+                    endpoint_notify: Arc::new(tokio::sync::Notify::new()),
                     sse_handle,
                     pending: pending_clone.clone(),
                     shutdown_flag,
                     disconnected_flag,
                     is_streamable_http: false,
-                })
+                };
+
+                // Legacy SSE is GET-first: the stream has to be open before
+                // anything can be sent, because the server names its POST
+                // endpoint on that stream.
+                transport.start_sse_loop(None);
+                Arc::new(transport)
             }
             McpTransport::StreamableHttp { url, headers } => {
                 let client = HttpClient::new();
@@ -544,6 +660,10 @@ impl McpClient {
                     client,
                     headers,
                     session_id,
+                    // StreamableHttp posts to the configured URL directly.
+                    post_url: Arc::new(Mutex::new(Some(url.clone()))),
+                    endpoint_ready: Arc::new(AtomicBool::new(true)),
+                    endpoint_notify: Arc::new(tokio::sync::Notify::new()),
                     sse_handle,
                     pending: pending_clone,
                     shutdown_flag,
